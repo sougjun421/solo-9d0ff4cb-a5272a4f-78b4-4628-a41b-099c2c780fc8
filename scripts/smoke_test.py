@@ -126,4 +126,91 @@ check("DEBUG rejected after expiry", r.json()["accepted"] == 0)
 lst = c.get("/api/v1/debug/sessions", params={"job_id": "expiry-job"}).json()
 check("session lazily marked EXPIRED", lst[0]["status"] == "EXPIRED", lst[0]["status"])
 
+# 6. ERROR error-code incident segments ---------------------------------------
+# Unique job per run so the script stays re-runnable against the same DB.
+seg_job = f"seg-smoke-{int(time.time())}"
+code = "E_TRANSCODE_42"
+t0 = datetime.now(timezone.utc) - timedelta(minutes=5)
+
+
+def coded_error(ts, shard, msg, err_code=code):
+    return c.post(
+        "/api/v1/logs",
+        json={
+            "logs": [
+                {
+                    "job_id": seg_job,
+                    "shard_id": shard,
+                    "level": "ERROR",
+                    "message": msg,
+                    "error_code": err_code,
+                    "generated_at": ts.isoformat(),
+                }
+            ]
+        },
+    ).json()["results"][0]
+
+
+# window A: two shards within 30s
+id_a = coded_error(t0, "shard-0", "a1")["segment_id"]
+check("first coded ERROR opens segment 1", isinstance(id_a, int))
+check(
+    "second shard within 30s joins the same segment",
+    coded_error(t0 + timedelta(seconds=20), "shard-1", "a2")["segment_id"] == id_a,
+)
+# window B: 60s after A's end -> separate segment
+id_b = coded_error(t0 + timedelta(seconds=80), "shard-2", "b1")["segment_id"]
+check("far ERROR opens a second segment", id_b != id_a)
+coded_error(t0 + timedelta(seconds=90), "shard-2", "b2")
+
+segments = c.get(f"/api/v1/error-segments/{seg_job}").json()
+check("two segments listed before merge", segments["total"] == 2, str(segments))
+
+# late bridge at t0+50: 40s after A end, 30s before B start -> merges both
+merged_id = coded_error(t0 + timedelta(seconds=50), "shard-3", "late bridge")[
+    "segment_id"
+]
+check("bridging ERROR keeps the predecessor segment number", merged_id == id_a)
+segments = c.get(f"/api/v1/error-segments/{seg_job}").json()
+check("list shows only the merged segment", segments["total"] == 1)
+only = segments["items"][0]
+check(
+    "merged segment spans both windows and counts all logs",
+    only["log_count"] == 5 and only["merged_from"] == [id_b],
+    str(only),
+)
+check(
+    "merged segment lists every involved shard",
+    only["shards"] == ["shard-0", "shard-1", "shard-2", "shard-3"],
+    str(only["shards"]),
+)
+
+# both old segment numbers return the whole merged segment and its logs
+for old in (id_a, id_b):
+    detail = c.get(f"/api/v1/error-segments/detail/{old}").json()
+    check(
+        f"old segment {old} redirects to merged whole",
+        detail["canonical_segment_id"] == id_a and detail["log_count"] == 5,
+        str(detail),
+    )
+    logs = c.get(f"/api/v1/error-segments/detail/{old}/logs").json()
+    check(f"old segment {old} returns all merged logs", logs["total"] == 5)
+
+check("unknown segment -> 404",
+      c.get("/api/v1/error-segments/detail/999999").status_code == 404)
+
+# ERROR without error_code stays outside segmentation
+r = c.post("/api/v1/logs",
+           json={"logs": [{"job_id": seg_job, "shard_id": "s",
+                           "level": "ERROR", "message": "no code"}]})
+check("codeless ERROR accepted", r.json()["accepted"] == 1)
+check("codeless ERROR creates no segment",
+      c.get(f"/api/v1/error-segments/{seg_job}").json()["total"] == 1)
+# error_code on non-ERROR is rejected
+r = c.post("/api/v1/logs",
+           json={"logs": [{"job_id": seg_job, "shard_id": "s",
+                           "level": "INFO", "message": "x",
+                           "error_code": code}]})
+check("error_code on INFO -> 422", r.status_code == 422)
+
 print("\nALL SMOKE CHECKS PASSED")

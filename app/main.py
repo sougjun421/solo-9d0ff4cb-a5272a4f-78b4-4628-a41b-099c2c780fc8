@@ -12,11 +12,14 @@ from fastapi import Depends, FastAPI, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from . import services
+from . import segments as seg_service
 from .database import get_sessionmaker, init_db
-from .models import DebugSession, LogEntry, SampleRun
+from .models import DebugSession, ErrorSegment, LogEntry, SampleRun
 from .schemas import (
     DebugOpenRequest,
     DebugSessionOut,
+    ErrorSegmentOut,
+    ErrorSegmentListResponse,
     IngestResultItem,
     LogEntryOut,
     LogIngestRequest,
@@ -24,6 +27,8 @@ from .schemas import (
     LogQueryResponse,
     SampleRunOut,
     SampleRunRequest,
+    SegmentDetailResponse,
+    SegmentLogsResponse,
 )
 from .runner import list_runs, spawn_sample_run
 
@@ -156,17 +161,22 @@ def ingest_logs(req: LogIngestRequest, db: Session = Depends(get_db)):
     results: list[IngestResultItem] = []
     accepted = rejected = 0
     for item in req.logs:
-        ok, reason, sid = services.ingest_one(
+        ok, reason, sid, segment_id = services.ingest_one(
             db,
             job_id=item.job_id,
             shard_id=item.shard_id,
             level=item.level,
             message=item.message,
             generated_at=item.generated_at,
+            error_code=item.error_code,
         )
         results.append(
             IngestResultItem(
-                accepted=ok, level=item.level, reason=reason, session_id=sid
+                accepted=ok,
+                level=item.level,
+                reason=reason,
+                session_id=sid,
+                segment_id=segment_id,
             )
         )
         accepted += int(ok)
@@ -195,17 +205,119 @@ def query_logs(
         description="Override auto behavior. Default: true only while ACTIVE.",
     ),
     level: str | None = Query(default=None, pattern="^(DEBUG|INFO|WARNING|ERROR)$"),
+    error_code: str | None = Query(
+        default=None, description="Filter by the ERROR error_code."
+    ),
     limit: int = Query(default=200, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ):
+    code = error_code.strip().upper() if error_code else None
     rows, debug_active, effective = services.query_logs(
-        db, job_id, include_debug=include_debug, level=level, limit=limit, offset=offset
+        db,
+        job_id,
+        include_debug=include_debug,
+        level=level,
+        limit=limit,
+        offset=offset,
+        error_code=code,
     )
     return LogQueryResponse(
         job_id=job_id,
         debug_active=debug_active,
         include_debug=effective,
+        total=len(rows),
+        items=[LogEntryOut.model_validate(r) for r in rows],
+    )
+
+
+# ---------------------------------------------------------------------------
+# ERROR incident segments
+# ---------------------------------------------------------------------------
+def _segment_out(db: Session, seg) -> ErrorSegmentOut:
+    return ErrorSegmentOut(
+        id=seg.id,
+        job_id=seg.job_id,
+        error_code=seg.error_code,
+        started_at=seg.started_at,
+        ended_at=seg.ended_at,
+        log_count=seg.log_count,
+        shards=seg_service.segment_shards(db, seg.id),
+        merged_from=seg_service.merged_from_ids(db, seg.id),
+    )
+
+
+@app.get(
+    "/api/v1/error-segments/{job_id}",
+    response_model=ErrorSegmentListResponse,
+    tags=["error-segments"],
+    summary="List a job's live incident segments (merged segments show once)",
+)
+def list_error_segments(
+    job_id: str,
+    error_code: str | None = Query(
+        default=None, description="Optional filter on the ERROR error_code."
+    ),
+    limit: int = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+):
+    code = error_code.strip().upper() if error_code else None
+    rows = seg_service.list_segments(db, job_id, code, limit=limit, offset=offset)
+    return ErrorSegmentListResponse(
+        job_id=job_id,
+        total=len(rows),
+        items=[_segment_out(db, s) for s in rows],
+    )
+
+
+@app.get(
+    "/api/v1/error-segments/detail/{segment_id}",
+    response_model=SegmentDetailResponse,
+    tags=["error-segments"],
+    summary="Get one segment; old ids absorbed by a merge redirect to the whole",
+)
+def get_error_segment(segment_id: int, db: Session = Depends(get_db)):
+    original = db.get(ErrorSegment, segment_id)
+    if original is None:
+        raise HTTPException(404, f"segment {segment_id} not found")
+    canonical = seg_service.resolve_segment(db, segment_id)
+    return SegmentDetailResponse(
+        segment_id=segment_id,
+        canonical_segment_id=canonical.id,
+        job_id=canonical.job_id,
+        error_code=canonical.error_code,
+        started_at=canonical.started_at,
+        ended_at=canonical.ended_at,
+        log_count=canonical.log_count,
+        shards=seg_service.segment_shards(db, canonical.id),
+        merged_from=seg_service.merged_from_ids(db, canonical.id),
+        was_merged=canonical.id != segment_id,
+    )
+
+
+@app.get(
+    "/api/v1/error-segments/detail/{segment_id}/logs",
+    response_model=SegmentLogsResponse,
+    tags=["error-segments"],
+    summary="Fetch the logs of one segment by segment number (index-only)",
+)
+def get_error_segment_logs(
+    segment_id: int,
+    limit: int = Query(default=500, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+):
+    original = db.get(ErrorSegment, segment_id)
+    if original is None:
+        raise HTTPException(404, f"segment {segment_id} not found")
+    canonical = seg_service.resolve_segment(db, segment_id)
+    rows = seg_service.fetch_segment_logs(db, canonical, limit=limit, offset=offset)
+    return SegmentLogsResponse(
+        segment_id=segment_id,
+        canonical_segment_id=canonical.id,
+        job_id=canonical.job_id,
+        error_code=canonical.error_code,
         total=len(rows),
         items=[LogEntryOut.model_validate(r) for r in rows],
     )
@@ -232,6 +344,8 @@ def start_sample_run(req: SampleRunRequest, db: Session = Depends(get_db)):
         max_delay_seconds=req.max_delay_seconds,
         seed=req.seed,
         base_url=base_url,
+        error_ratio=req.error_ratio,
+        error_code=req.error_code,
     )
     return SampleRunOut.model_validate(run)
 

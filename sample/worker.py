@@ -28,6 +28,8 @@ def main() -> int:
     p.add_argument("--shard", required=True)
     p.add_argument("--lines", type=int, default=10)
     p.add_argument("--debug-ratio", type=float, default=0.5)
+    p.add_argument("--error-ratio", type=float, default=0.0)
+    p.add_argument("--error-code", default="E_TRANSCODE_FAILED")
     p.add_argument("--max-delay", type=float, default=1.5)
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--batch-size", type=int, default=1)
@@ -39,17 +41,24 @@ def main() -> int:
     # 1. Produce all lines first, stamping generated_at at production time.
     pending: list[dict] = []
     for i in range(args.lines):
-        level = "DEBUG" if rng.random() < args.debug_ratio else "INFO"
-        pending.append(
-            {
-                "job_id": args.job_id,
-                "shard_id": args.shard,
-                "level": level,
-                "message": f"[{args.shard}] frame {i:04d} {level.lower()} event",
-                "generated_at": datetime.now(timezone.utc).isoformat(),
-                "_delay": rng.uniform(0.0, args.max_delay),
-            }
-        )
+        r = rng.random()
+        if r < args.error_ratio:
+            level, error_code = "ERROR", args.error_code
+        elif r < args.error_ratio + args.debug_ratio:
+            level, error_code = "DEBUG", None
+        else:
+            level, error_code = "INFO", None
+        line = {
+            "job_id": args.job_id,
+            "shard_id": args.shard,
+            "level": level,
+            "message": f"[{args.shard}] frame {i:04d} {level.lower()} event",
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "_delay": rng.uniform(0.0, args.max_delay),
+        }
+        if error_code:
+            line["error_code"] = error_code
+        pending.append(line)
 
     # 2. Deliver after per-line random delay -> delayed delivery is the norm.
     accepted = rejected = 0

@@ -50,6 +50,8 @@ def spawn_sample_run(
     max_delay_seconds: float,
     seed: int | None,
     base_url: str,
+    error_ratio: float = 0.0,
+    error_code: str = "E_TRANSCODE_FAILED",
 ) -> SampleRun:
     run = SampleRun(
         job_id=job_id,
@@ -79,6 +81,10 @@ def spawn_sample_run(
             str(lines_per_process),
             "--debug-ratio",
             str(debug_ratio),
+            "--error-ratio",
+            str(error_ratio),
+            "--error-code",
+            error_code,
             "--max-delay",
             str(max_delay_seconds),
             "--seed",

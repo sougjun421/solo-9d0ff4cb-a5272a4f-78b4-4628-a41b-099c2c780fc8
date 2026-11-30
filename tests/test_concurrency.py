@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -227,3 +228,115 @@ def test_revoke_under_concurrent_traffic(live_server):
     sess = httpx.get(f"{base}/api/v1/debug/sessions", params={"job_id": job}).json()
     assert sess[0]["status"] == "REVOKED"
     assert sess[0]["quota_used"] == sum(accepted_before) <= quota
+
+
+def test_concurrent_coded_errors_segment_consistently(live_server):
+    """Many threads write same-code ERRORs inside one 30s window over HTTP:
+    exactly one segment must exist and every stored row belong to it."""
+    base = live_server.base_url
+    job = "job-seg-http-race"
+    code = "E_TRANSCODE_42"
+    writers, per_writer = 16, 6
+
+    def write(i: int):
+        ts = (
+            datetime.now(timezone.utc) - timedelta(seconds=(i % 25))
+        ).isoformat()
+        rr = httpx.post(
+            f"{base}/api/v1/logs",
+            json={
+                "logs": [
+                    {
+                        "job_id": job,
+                        "shard_id": f"shard-{i % 4}",
+                        "level": "ERROR",
+                        "message": f"race {i}",
+                        "error_code": code,
+                        "generated_at": ts,
+                    }
+                ]
+            },
+            timeout=30,
+        )
+        return rr.json()["results"][0]
+
+    with ThreadPoolExecutor(max_workers=writers) as pool:
+        results = list(pool.map(write, range(writers * per_writer)))
+    assert all(r["accepted"] for r in results), results
+
+    listing = httpx.get(
+        f"{base}/api/v1/error-segments/{job}", params={"error_code": code}
+    ).json()
+    assert listing["total"] == 1, listing
+    seg = listing["items"][0]
+    assert seg["log_count"] == writers * per_writer
+    assert seg["shards"] == [f"shard-{i}" for i in range(4)]
+
+    logs = httpx.get(
+        f"{base}/api/v1/error-segments/detail/{seg['id']}/logs"
+    ).json()
+    assert logs["total"] == writers * per_writer
+    times = [x["generated_at"] for x in logs["items"]]
+    assert times == sorted(times)
+
+
+def test_concurrent_late_bridges_merge_once(live_server):
+    """Two segments exist; several bridging ERRORs arrive concurrently:
+    exactly one merged segment survives and both old ids return the whole."""
+    base = live_server.base_url
+    job = "job-seg-http-merge"
+    code = "E_TRANSCODE_42"
+    t0 = datetime.now(timezone.utc) - timedelta(minutes=10)
+
+    def post_error(ts, shard, msg):
+        return httpx.post(
+            f"{base}/api/v1/logs",
+            json={
+                "logs": [
+                    {
+                        "job_id": job,
+                        "shard_id": shard,
+                        "level": "ERROR",
+                        "message": msg,
+                        "error_code": code,
+                        "generated_at": ts.isoformat(),
+                    }
+                ]
+            },
+            timeout=30,
+        ).json()["results"][0]
+
+    seg_a = post_error(t0, "shard-0", "a1")["segment_id"]
+    post_error(t0 + timedelta(seconds=10), "shard-0", "a2")
+    # B starts at +65: the 55s gap keeps them separate, but any timestamp in
+    # [+35, +40] is within 30s of both A's end (+10) and B's start (+65).
+    seg_b = post_error(t0 + timedelta(seconds=65), "shard-1", "b1")["segment_id"]
+    post_error(t0 + timedelta(seconds=75), "shard-1", "b2")
+    assert seg_a != seg_b
+
+    # Three genuine bridges, racing. Whichever commits first performs the
+    # merge; the others then fall inside the merged span and just join.
+    def bridge(i):
+        return post_error(
+            t0 + timedelta(seconds=36 + 2 * i), f"shard-{i}", f"bridge-{i}"
+        )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        merged = list(pool.map(bridge, range(3)))
+    assert all(r["accepted"] for r in merged), merged
+
+    listing = httpx.get(f"{base}/api/v1/error-segments/{job}").json()
+    assert listing["total"] == 1, listing
+    survivor = listing["items"][0]
+    assert survivor["log_count"] == 7
+    # Every old segment number still returns the full merged segment.
+    for old_id in (seg_a, seg_b):
+        detail = httpx.get(
+            f"{base}/api/v1/error-segments/detail/{old_id}"
+        ).json()
+        assert detail["canonical_segment_id"] == survivor["id"]
+        assert detail["log_count"] == 7
+        logs = httpx.get(
+            f"{base}/api/v1/error-segments/detail/{old_id}/logs"
+        ).json()
+        assert logs["total"] == 7

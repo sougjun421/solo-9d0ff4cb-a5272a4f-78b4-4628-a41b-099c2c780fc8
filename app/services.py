@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
+from . import segments as seg_service
 from .config import get_settings
 from .models import DebugSession, LogEntry, utcnow
 
@@ -160,6 +161,13 @@ def reset_fail_counter() -> None:
     _fail_counter["n"] = 0
 
 
+_error_fail_counter = {"n": 0}
+
+
+def reset_error_fail_counter() -> None:
+    _error_fail_counter["n"] = 0
+
+
 def _maybe_inject_insert_failure() -> None:
     nth = get_settings().fail_every_nth_debug
     if nth <= 0:
@@ -168,6 +176,18 @@ def _maybe_inject_insert_failure() -> None:
     if _fail_counter["n"] % nth == 0:
         raise RuntimeError(
             f"injected storage failure on DEBUG insert (attempt #{_fail_counter['n']})"
+        )
+
+
+def _maybe_inject_error_failure() -> None:
+    nth = get_settings().fail_every_nth_error
+    if nth <= 0:
+        return
+    _error_fail_counter["n"] += 1
+    if _error_fail_counter["n"] % nth == 0:
+        raise RuntimeError(
+            f"injected storage failure on ERROR insert (attempt "
+            f"#{_error_fail_counter['n']})"
         )
 
 
@@ -205,106 +225,176 @@ def ingest_one(
     level: str,
     message: str,
     generated_at: datetime | None,
-) -> tuple[bool, str, int | None]:
-    """Ingest one log line. Returns (accepted, reason, session_id).
+    error_code: str | None = None,
+) -> tuple[bool, str, int | None, int | None]:
+    """Ingest one log line.
+
+    Returns (accepted, reason, session_id, segment_id).
 
     Rules:
-      * INFO/WARNING/ERROR always pass, never consume quota.
+      * INFO/WARNING always pass, never consume quota.
+      * ERROR always passes. When it carries an ``error_code`` the line and
+        its incident segment are maintained together in ONE serialized
+        transaction (per job+code key lock): append to an existing segment,
+        open a new one, or merge two via a late bridging line.
       * DEBUG requires an ACTIVE session at *arrival* time, and the line's
         generated_at must fall inside that session's window. Delayed delivery
         of a line generated while the window was open is accepted; lines
         generated before the window opened or after it closed are rejected.
       * Quota check and increment happen in the SAME transaction as the row
         insert, under a row lock. Any failure rolls the whole transaction
-        back, so quota is never charged for a line that was not stored.
+        back, so neither quota nor segment state changes for a line that was
+        not stored.
     """
     now = utcnow()
     gen = _as_utc(generated_at) if generated_at else now
     level = level.upper()
 
     try:
-        if level != "DEBUG":
+        if level == "DEBUG":
+            return _ingest_debug(session, job_id, shard_id, message, now, gen)
+
+        if level != "ERROR" and error_code:
+            # Defensive: the schema already rejects this, but keep the
+            # service boundary honest when called directly (e.g. tests).
+            session.rollback()
+            return (
+                False,
+                "rejected: error_code is only allowed on ERROR lines",
+                None,
+                None,
+            )
+
+        if level == "ERROR" and error_code:
+            # ---- coded ERROR: log + segment take effect atomically ---------
+            seg_service.acquire_segment_lock(session, job_id, error_code)
+            segment = seg_service.assign_segment(
+                session,
+                job_id=job_id,
+                error_code=error_code,
+                shard_id=shard_id,
+                generated_at=gen,
+            )
             entry = LogEntry(
                 job_id=job_id,
                 shard_id=shard_id,
                 level=level,
                 message=message,
+                error_code=error_code,
+                segment_id=segment.id,
                 generated_at=gen,
                 stored_at=now,
                 session_id=None,
             )
+            # Test-only fault injection: failure below rolls back both the
+            # segment bookkeeping and the (not-yet-stored) log row.
+            _maybe_inject_error_failure()
             session.add(entry)
+            session.flush()  # failure here rolls back the segment work too
             session.commit()
-            return True, f"{level} stored (no quota charged)", None
-
-        # ---- DEBUG path: single serialized transaction ---------------------
-        ds = _lock_active_session(session, job_id, now)
-        if ds is None:
-            session.rollback()
             return (
-                False,
-                "rejected: no ACTIVE debug session at arrival "
-                "(never opened / revoked / expired)",
+                True,
+                f"ERROR stored in segment {segment.id} (code {error_code})",
                 None,
+                segment.id,
             )
 
-        # Validity of the line's own generation timestamp against the window.
-        if gen < _as_utc(ds.created_at):
-            session.rollback()
-            return (
-                False,
-                f"rejected: generated_at {gen.isoformat()} predates session "
-                f"opened_at {_as_utc(ds.created_at).isoformat()}",
-                None,
-            )
-        if gen > _as_utc(ds.expires_at):
-            session.rollback()
-            return (
-                False,
-                f"rejected: generated_at {gen.isoformat()} is after session "
-                f"expires_at {_as_utc(ds.expires_at).isoformat()}",
-                None,
-            )
-
-        remaining = ds.quota_limit - ds.quota_used
-        if remaining <= 0:
-            session.rollback()
-            return (
-                False,
-                f"rejected: shared DEBUG quota exhausted "
-                f"({ds.quota_used}/{ds.quota_limit})",
-                None,
-            )
-
-        # Test-only fault injection happens BEFORE quota increment and inside
-        # the transaction; rollback below leaves quota_used untouched.
-        _maybe_inject_insert_failure()
-
+        # Plain INFO / WARNING / ERROR without a code: single-row txn.
         entry = LogEntry(
             job_id=job_id,
             shard_id=shard_id,
-            level="DEBUG",
+            level=level,
             message=message,
             generated_at=gen,
             stored_at=now,
-            session_id=ds.id,
+            session_id=None,
         )
         session.add(entry)
-        session.flush()  # fail here (e.g. constraint) -> rollback, no charge
-        ds.quota_used += 1
         session.commit()
-        return (
-            True,
-            f"DEBUG stored under session {ds.id}; quota "
-            f"{ds.quota_used}/{ds.quota_limit}",
-            ds.id,
-        )
+        return True, f"{level} stored (no quota charged)", None, None
     except OperationalError as exc:
         session.rollback()
-        return False, f"storage error (rolled back, quota unchanged): {exc.orig}", None
-    except Exception as exc:  # noqa: BLE001 - any insert failure must not charge
+        return False, f"storage error (rolled back, state unchanged): {exc.orig}", None, None
+    except Exception as exc:  # noqa: BLE001 - any insert failure must leave no trace
         session.rollback()
-        return False, f"insert failed (rolled back, quota unchanged): {exc}", None
+        return False, f"insert failed (rolled back, state unchanged): {exc}", None, None
+
+
+def _ingest_debug(
+    session: Session,
+    job_id: str,
+    shard_id: str,
+    message: str,
+    now: datetime,
+    gen: datetime,
+) -> tuple[bool, str, int | None, int | None]:
+    # ---- DEBUG path: single serialized transaction -------------------------
+    ds = _lock_active_session(session, job_id, now)
+    if ds is None:
+        session.rollback()
+        return (
+            False,
+            "rejected: no ACTIVE debug session at arrival "
+            "(never opened / revoked / expired)",
+            None,
+            None,
+        )
+
+    # Validity of the line's own generation timestamp against the window.
+    if gen < _as_utc(ds.created_at):
+        session.rollback()
+        return (
+            False,
+            f"rejected: generated_at {gen.isoformat()} predates session "
+            f"opened_at {_as_utc(ds.created_at).isoformat()}",
+            None,
+            None,
+        )
+    if gen > _as_utc(ds.expires_at):
+        session.rollback()
+        return (
+            False,
+            f"rejected: generated_at {gen.isoformat()} is after session "
+            f"expires_at {_as_utc(ds.expires_at).isoformat()}",
+            None,
+            None,
+        )
+
+    remaining = ds.quota_limit - ds.quota_used
+    if remaining <= 0:
+        session.rollback()
+        return (
+            False,
+            f"rejected: shared DEBUG quota exhausted "
+            f"({ds.quota_used}/{ds.quota_limit})",
+            None,
+            None,
+        )
+
+    # Test-only fault injection happens BEFORE quota increment and inside
+    # the transaction; rollback below leaves quota_used untouched.
+    _maybe_inject_insert_failure()
+
+    entry = LogEntry(
+        job_id=job_id,
+        shard_id=shard_id,
+        level="DEBUG",
+        message=message,
+        generated_at=gen,
+        stored_at=now,
+        session_id=ds.id,
+    )
+    session.add(entry)
+    session.flush()  # fail here (e.g. constraint) -> rollback, no charge
+    ds.quota_used += 1
+    session.commit()
+    return (
+        True,
+        f"DEBUG stored under session {ds.id}; quota "
+        f"{ds.quota_used}/{ds.quota_limit}",
+        ds.id,
+        None,
+    )
 
 
 def query_logs(
@@ -314,6 +404,7 @@ def query_logs(
     level: str | None = None,
     limit: int = 200,
     offset: int = 0,
+    error_code: str | None = None,
 ) -> tuple[list[LogEntry], bool, bool]:
     """Query stored logs for a job.
 
@@ -338,6 +429,8 @@ def query_logs(
         stmt = stmt.where(LogEntry.level == level.upper())
     if not include_debug:
         stmt = stmt.where(LogEntry.level != "DEBUG")
+    if error_code:
+        stmt = stmt.where(LogEntry.error_code == error_code)
     stmt = stmt.order_by(LogEntry.generated_at.asc(), LogEntry.id.asc())
     stmt = stmt.limit(min(max(limit, 1), 1000)).offset(max(offset, 0))
     rows = list(session.scalars(stmt).all())

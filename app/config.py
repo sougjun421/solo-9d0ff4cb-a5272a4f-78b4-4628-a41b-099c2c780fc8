@@ -13,6 +13,9 @@ class Settings:
         # Fail every Nth accepted DEBUG insert (0 disables). Test-only fault
         # injection, used to prove "入库失败不扣额".
         self.fail_every_nth_debug = int(os.getenv("FAIL_EVERY_NTH_DEBUG", "0"))
+        # Same idea for coded ERROR inserts: proves a failed write leaves both
+        # the log and the incident segment state untouched (0 disables).
+        self.fail_every_nth_error = int(os.getenv("FAIL_EVERY_NTH_ERROR", "0"))
 
 
 @lru_cache

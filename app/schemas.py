@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class DebugOpenRequest(BaseModel):
@@ -49,6 +49,28 @@ class LogIngestItem(BaseModel):
     # Optional: when the line was produced. Defaults to server time on arrival.
     # A past timestamp models delayed delivery of an already-produced line.
     generated_at: datetime | None = None
+    # Optional error code, valid only for ERROR lines. Same-code ERRORs of a
+    # job are grouped into 30s-gap incident segments.
+    error_code: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+        examples=["E_TRANSCODE_42"],
+    )
+
+    @field_validator("error_code")
+    @classmethod
+    def _normalize_code(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return v.strip().upper()
+
+    @model_validator(mode="after")
+    def _code_only_on_error(self):
+        if self.error_code and self.level != "ERROR":
+            raise ValueError("error_code is only allowed on ERROR lines")
+        return self
 
 
 class LogIngestRequest(BaseModel):
@@ -60,6 +82,7 @@ class IngestResultItem(BaseModel):
     level: str
     reason: str
     session_id: int | None = None
+    segment_id: int | None = None
 
 
 class LogIngestResponse(BaseModel):
@@ -78,6 +101,8 @@ class LogEntryOut(BaseModel):
     generated_at: datetime
     stored_at: datetime
     session_id: int | None = None
+    error_code: str | None = None
+    segment_id: int | None = None
 
     model_config = {"from_attributes": True}
 
@@ -97,10 +122,32 @@ class SampleRunRequest(BaseModel):
     debug_ratio: float = Field(
         0.5, ge=0.0, le=1.0, description="Fraction of lines emitted at DEBUG."
     )
+    # Fraction of lines emitted at ERROR with error_code (segmented incident
+    # windows). Sampled first, so error_ratio + debug_ratio must stay <= 1.
+    error_ratio: float = Field(
+        0.0, ge=0.0, le=1.0, description="Fraction of lines emitted as coded ERROR."
+    )
+    error_code: str = Field(
+        "E_TRANSCODE_FAILED",
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+    )
     # Each line is buffered for a random delay up to this many seconds before
     # delivery, exercising the "延后送达" path.
     max_delay_seconds: float = Field(1.5, ge=0.0, le=120.0)
     seed: int | None = None
+
+    @field_validator("error_code")
+    @classmethod
+    def _normalize_code(cls, v: str) -> str:
+        return v.strip().upper()
+
+    @model_validator(mode="after")
+    def _ratios_fit(self):
+        if self.error_ratio + self.debug_ratio > 1.0:
+            raise ValueError("error_ratio + debug_ratio must be <= 1.0")
+        return self
 
 
 class SampleRunOut(BaseModel):
@@ -115,3 +162,44 @@ class SampleRunOut(BaseModel):
     finished_at: datetime | None
 
     model_config = {"from_attributes": True}
+
+
+class ErrorSegmentOut(BaseModel):
+    id: int
+    job_id: str
+    error_code: str
+    started_at: datetime
+    ended_at: datetime
+    log_count: int
+    shards: list[str]
+    # Old segment numbers absorbed into this one by late merges; each of them
+    # still resolves to this whole segment.
+    merged_from: list[int] = []
+
+
+class ErrorSegmentListResponse(BaseModel):
+    job_id: str
+    total: int
+    items: list[ErrorSegmentOut]
+
+
+class SegmentDetailResponse(BaseModel):
+    segment_id: int
+    canonical_segment_id: int
+    job_id: str
+    error_code: str
+    started_at: datetime
+    ended_at: datetime
+    log_count: int
+    shards: list[str]
+    merged_from: list[int]
+    was_merged: bool
+
+
+class SegmentLogsResponse(BaseModel):
+    segment_id: int
+    canonical_segment_id: int
+    job_id: str
+    error_code: str
+    total: int
+    items: list[LogEntryOut]
